@@ -1,8 +1,11 @@
 const DIRECT_EXTENSIONS = /\.(mp4|webm|og[gv]|m4v|mov)(?:$|\?)/i;
+const HLS_EXTENSIONS = /\.m3u8(?:$|\?)/i;
 const VK_HOST = /(^|\.)vk(video)?\.(com|ru)$/;
 
 export class VideoUrlError extends Error {
-  constructor(message) { super(message); this.name = 'VideoUrlError'; }
+  // code 'unsupported' means "valid URL, just not a provider we embed" - the
+  // caller may hand it to the server-side page resolver instead of giving up.
+  constructor(message, code = 'invalid') { super(message); this.name = 'VideoUrlError'; this.code = code; }
 }
 
 /** Parse supported video URLs (or a pasted <iframe> embed code) into a safe, serializable description. */
@@ -51,6 +54,7 @@ export function parseVideoUrl(input) {
       return video;
     }
   }
+  if (HLS_EXTENSIONS.test(url.pathname)) return { provider: 'hls', url: originalUrl, originalUrl, type: 'html5' };
   if (DIRECT_EXTENSIONS.test(url.pathname) || DIRECT_EXTENSIONS.test(originalUrl)) return { provider: 'direct', url: originalUrl, originalUrl, type: 'html5' };
-  throw new VideoUrlError('Такая ссылка не поддерживается. Подходят VK Видео, YouTube, Vimeo, Twitch и прямые ссылки на .mp4');
+  throw new VideoUrlError('Такая ссылка не поддерживается напрямую', 'unsupported');
 }

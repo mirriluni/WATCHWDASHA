@@ -71,6 +71,15 @@ const describePlayerError = (error, video) => {
       'Если видео заблокировано для вашей страны — поможет только VPN.',
     ], open,
   };
+  if (video?.provider === 'hls' || video?.provider === 'direct') return {
+    title: error.code === 'unsupported' ? 'Этот браузер не умеет играть такой поток' : 'Поток не воспроизводится',
+    text: error.code === 'unsupported' ? 'Откройте сайт в Chrome или Safari.' : 'Источник не отдал видео ни напрямую, ни через наш сервер — обычно ссылка на поток устарела (у многих сайтов она живёт минуты) или сайт пускает только своих.',
+    steps: [
+      'Нажмите «+» и вставьте ссылку на страницу ещё раз — сервер получит свежий поток.',
+      'Если не помогает — вставьте прямую ссылку на .m3u8/.mp4 (DevTools → Network → фильтр «m3u8»).',
+      'Для нестабильных сайтов проще скачать серию и залить её в VK Видео — там синхронизация работает надёжнее всего.',
+    ], open: 'Открыть страницу источника',
+  };
   if (video?.provider === 'youtube') return {
     title: `YouTube не воспроизводит это видео${error.code ? ` (код ${error.code})` : ''}`,
     text: [101, 150].includes(Number(error.code)) ? 'Автор запретил встраивание этого видео на другие сайты.' : Number(error.code) === 100 ? 'Видео удалено или приватное.' : 'Проверьте, что видео открывается у вас напрямую.',
@@ -78,7 +87,7 @@ const describePlayerError = (error, video) => {
   };
   return { title: 'Видео не воспроизводится', text: 'Проверьте ссылку и попробуйте ещё раз.', steps: [], open };
 };
-const exactSyncProviders = ['youtube', 'vimeo', 'direct', 'vk'];
+const exactSyncProviders = ['youtube', 'vimeo', 'direct', 'hls', 'vk'];
 // A drift smaller than this is imperceptible and not worth re-seeking for:
 // re-seeking an iframe player (YouTube/VK) forces it to rebuffer, which
 // fires its own "playing" state event and can bounce back through the room.
@@ -452,7 +461,8 @@ function Room({ account, onLogout }) {
         if (msg.type === 'loadVideo') loadOrSync(msg.video, msg.playback);
         if (msg.type === 'sync') { if (msg.video) loadOrSync(msg.video, msg.playback); }
         if (['play','pause','seek','ended'].includes(msg.type)) applySync({ playback: { state: msg.type === 'play' ? 'playing' : msg.type === 'pause' || msg.type === 'ended' ? 'paused' : playback.current.state, currentTime: msg.time, updatedAt: msg.timestamp } });
-        if (msg.type === 'error') flashNoticeRef.current(msg.message);
+        if (msg.type === 'resolving') setNotice('Ищем видео на странице… это может занять до 30 секунд');
+        if (msg.type === 'error') flashNoticeRef.current(msg.message, 9000);
         if (msg.type === 'stats') setStats({ totalSeconds: msg.totalSeconds, partners: msg.partners || [] });
       };
     };
@@ -505,7 +515,18 @@ function Room({ account, onLogout }) {
     setDiag({ loading: false, probes, state: state ?? '—', sdk: !!window.VK?.VideoPlayer, ua: UA, inApp: IN_APP_BROWSER, ios: IS_IOS, online: navigator.onLine });
   };
   const dismissHint = () => { setHintDismissed(true); try { localStorage.setItem('wt_hint_dismissed', '1'); } catch { /* ignore */ } };
-  const add = e => { e.preventDefault(); try { parseVideoUrl(url); send({ type: 'loadVideo', url }); setUrl(''); setShowAdd(false); } catch (error) { flashNotice(error.message); } };
+  const add = e => {
+    e.preventDefault();
+    const text = url.trim(); if (!text) return;
+    try { parseVideoUrl(text); }
+    catch (error) {
+      if (error.code !== 'unsupported') return flashNotice(error.message);
+      // Not a provider we embed directly - the server will try to find the
+      // stream on that page. Takes a few seconds; say so instead of going quiet.
+      setNotice('Ищем видео на странице… это может занять до 30 секунд');
+    }
+    send({ type: 'loadVideo', url: text }); setUrl(''); setShowAdd(false);
+  };
   // Opening the panel used to always start from a blank field, so there was
   // no way to see what's currently playing without leaving the room - now it
   // shows the current video's link, ready to edit or replace.

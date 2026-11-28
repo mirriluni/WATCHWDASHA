@@ -4,6 +4,8 @@
 //            adStarted, adCompleted, autoplayBlocked, retrying
 //   methods: play, pause, seek, getCurrentTime, getDuration, getState
 //            (playing|paused|ended|unstarted|null), mute, unmute, isMuted, destroy
+import Hls from 'hls.js';
+
 export class BasePlayer {
   constructor() { this.events = new EventTarget(); }
   on(event, callback) { this.events.addEventListener(event, e => callback(e.detail)); }
@@ -13,24 +15,60 @@ export class BasePlayer {
   destroy() { this.root?.remove(); }
 }
 
+// Our own <video> for direct .mp4 and HLS (.m3u8) streams - including
+// whatever the server's page resolver dug up. Full control = exact sync.
+// Each stream comes with up to two sources: the original URL and a signed
+// /api/stream proxy URL; if the original fails (Referer lock, no CORS for
+// hls.js, expired token) we silently fall through to the proxy.
 export class Html5Player extends BasePlayer {
   constructor(container, video, { startTime = 0 } = {}) {
     super();
     const el = document.createElement('video');
-    el.controls = true; el.playsInline = true; el.className = 'media'; el.preload = 'auto'; el.src = video.url;
-    this.root = el; container.replaceChildren(el);
-    el.addEventListener('loadedmetadata', () => { if (startTime > 0) el.currentTime = startTime; this.emit('ready'); });
+    el.controls = true; el.playsInline = true; el.className = 'media'; el.preload = 'auto';
+    this.root = el; this.video = video; this.startTime = startTime;
+    this.sources = [...new Set([video.needsProxy ? video.proxyUrl : video.url, video.url, video.proxyUrl].filter(Boolean))];
+    this.sourceIndex = 0; this.readyFired = false; this.destroyed = false;
+    container.replaceChildren(el);
+    el.addEventListener('loadedmetadata', () => { if (this.readyFired) return; this.readyFired = true; if (startTime > 0) el.currentTime = startTime; this.emit('ready'); });
     el.addEventListener('play', () => this.emit('playing'));
     el.addEventListener('pause', () => { if (!el.ended) this.emit('paused'); });
     el.addEventListener('ended', () => this.emit('ended'));
     el.addEventListener('seeked', () => this.emit('seeked'));
     el.addEventListener('timeupdate', () => this.emit('timeupdate'));
-    el.addEventListener('error', () => this.emit('error', { code: el.error?.code || 'media' }));
+    el.addEventListener('error', () => { if (!this.hls) this.fail(el.error?.code === 4 ? 'network' : 'media'); });
+    this.attach();
   }
+  get currentSrc() { return this.sources[this.sourceIndex]; }
+  get isHls() { return this.video.provider === 'hls' || /\.m3u8(\?|$)/i.test(this.video.url || ''); }
+  attach() {
+    if (this.destroyed) return;
+    this.detachHls();
+    const src = this.currentSrc; const viaProxy = src === this.video.proxyUrl && src !== this.video.url;
+    this.emit('status', { text: viaProxy ? 'Источник не отдаёт поток напрямую — идём через наш сервер…' : 'Загружаем поток…' });
+    if (!this.isHls) { this.root.src = src; this.root.load(); return; }
+    // iOS Safari has no MSE, so hls.js can't run there - but it plays HLS
+    // natively. Everywhere else hls.js is the reliable choice.
+    if (Hls.isSupported()) {
+      const hls = new Hls({ enableWorker: true, backBufferLength: 60, maxBufferLength: 30 });
+      this.hls = hls;
+      hls.on(Hls.Events.ERROR, (_, data) => { if (data?.fatal) this.fail(data.type === Hls.ErrorTypes.NETWORK_ERROR ? 'network' : 'media'); });
+      hls.loadSource(src); hls.attachMedia(this.root);
+      return;
+    }
+    if (this.root.canPlayType('application/vnd.apple.mpegurl')) { this.root.src = src; this.root.load(); return; }
+    this.fail('unsupported');
+  }
+  fail(code) {
+    if (this.destroyed) return;
+    if (this.sourceIndex < this.sources.length - 1) { this.sourceIndex++; this.emit('retrying', { host: 'наш сервер', reason: code }); this.attach(); return; }
+    this.emit('error', { code });
+  }
+  detachHls() { try { this.hls?.destroy(); } catch { /* ignore */ } this.hls = null; }
   async play() { await this.root.play(); } async pause() { this.root.pause(); } async seek(t) { this.root.currentTime = t; }
   async getCurrentTime() { return this.root.currentTime || 0; } async getDuration() { return this.root.duration || 0; }
   async getState() { return this.root.ended ? 'ended' : this.root.paused ? 'paused' : 'playing'; }
   async mute() { this.root.muted = true; } async unmute() { this.root.muted = false; } async isMuted() { return this.root.muted; }
+  destroy() { this.destroyed = true; this.detachHls(); super.destroy(); }
 }
 
 function frame(container, src, label) {
@@ -207,4 +245,4 @@ function vkApi(host) {
     }, 50);
   }));
 }
-export const playerFor = { youtube: YouTubePlayer, vimeo: VimeoPlayer, direct: Html5Player, twitch: TwitchPlayer, vk: VkPlayer };
+export const playerFor = { youtube: YouTubePlayer, vimeo: VimeoPlayer, direct: Html5Player, hls: Html5Player, twitch: TwitchPlayer, vk: VkPlayer };

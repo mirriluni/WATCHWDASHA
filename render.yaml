@@ -3,7 +3,13 @@ services:
     name: watchtogether
     runtime: node
     plan: free
-    buildCommand: npm ci && npm run build
+    # yt-dlp is a self-contained Linux binary - no Python needed. If the
+    # download fails the build still succeeds; only page-link resolving
+    # falls back to the built-in generic extractor.
+    buildCommand: npm ci && npm run build && (mkdir -p bin && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o bin/yt-dlp && chmod +x bin/yt-dlp || echo "yt-dlp download skipped")
     startCommand: npm start
     healthCheckPath: /
     autoDeployTrigger: commit
+    envVars:
+      - key: STREAM_SECRET
+        generateValue: true

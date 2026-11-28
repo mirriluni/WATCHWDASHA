@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initDb, register, login, logout, resolveSession, AuthError, addWatchSeconds, getStats, pairKey } from './db.js';
+import { resolveStream, withProxy, streamHandler, ResolveError } from './resolve.js';
 
 initDb().catch(error => console.error('initDb failed:', error));
 
@@ -21,6 +22,7 @@ const authHandler = fn => async (req, res) => {
 app.post('/api/register', authHandler(req => register(req.body?.username, req.body?.password)));
 app.post('/api/login', authHandler(req => login(req.body?.username, req.body?.password)));
 app.post('/api/logout', authHandler(async req => { await logout(req.body?.token); return { ok: true }; }));
+app.get('/api/stream', (req, res) => streamHandler(req, res).catch(error => { console.error('stream proxy:', error); if (!res.headersSent) res.status(502).end(); }));
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(__dirname, '../dist');
@@ -102,8 +104,22 @@ wss.on('connection', async (ws, request) => {
       user.position = time; user.positionUpdatedAt = now(); return sendRoster(r);
     }
     if (msg.type === 'loadVideo') {
-      try { r.video = parseVideoUrl(msg.url); r.playback = { state: 'paused', currentTime: 0, updatedAt: now() }; emit(r, { type: 'loadVideo', video: r.video, playback: r.playback, by: user.id }); }
-      catch (e) { ws.send(JSON.stringify({ type: 'error', message: e instanceof VideoUrlError ? e.message : 'Unable to load video' })); }
+      if (typeof msg.url !== 'string' || msg.url.length > 4000) return;
+      (async () => {
+        let video = null;
+        try { video = parseVideoUrl(msg.url); }
+        catch (e) { if (!(e instanceof VideoUrlError) || e.code !== 'unsupported') return ws.send(JSON.stringify({ type: 'error', message: e instanceof VideoUrlError ? e.message : 'Не удалось загрузить видео' })); }
+        if (!video) {
+          // Not one of the embeddable providers - go find the actual stream
+          // on that page so it can play in our own (syncable) player.
+          ws.send(JSON.stringify({ type: 'resolving' }));
+          try { video = await resolveStream(msg.url.trim()); }
+          catch (e) { console.warn('resolve failed:', msg.url, e.message); return ws.send(JSON.stringify({ type: 'error', message: e instanceof ResolveError ? e.message : 'Не удалось найти видео на странице' })); }
+        }
+        video = withProxy(video);
+        r.video = video; r.playback = { state: 'paused', currentTime: 0, updatedAt: now() };
+        emit(r, { type: 'loadVideo', video: r.video, playback: r.playback, by: user.id });
+      })().catch(error => console.error('loadVideo:', error));
       return;
     }
     if (!r.video || !['play', 'pause', 'seek', 'ended', 'syncRequest', 'forceSync'].includes(msg.type)) return;
